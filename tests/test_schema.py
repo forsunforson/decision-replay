@@ -99,6 +99,30 @@ class TestSchemaRoundTrip(unittest.TestCase):
         os1 = OpeningState(as_of=date(2025, 1, 1), living_pool_cny=Decimal("1200000"))
         self.assertEqual(os1.to_dict(), OpeningState.from_dict(os1.to_dict()).to_dict())
 
+    def test_v11_rule_policy_roundtrip_and_v10_compat(self):
+        pol = RulePolicy(
+            policy_id="v11_full",
+            name="v1.1 Full Friction",
+            basket_rebalance_band=Decimal("0.10"),
+            default_hk_fee_bps=Decimal("15"),
+            default_cn_fee_bps=Decimal("8"),
+            default_us_fee_bps=Decimal("5"),
+            fx_spread_bps=Decimal("25"),
+            basket_proxy_fee_bps=Decimal("5"),
+            basket_proxy_annual_drag=Decimal("0.008"),
+            debt_annual_interest_rate=Decimal("0.04"),
+            buy_scaling_mode="proportional",
+        )
+        restored = RulePolicy.from_dict(pol.to_dict())
+        self.assertEqual(pol, restored)
+
+        legacy_dict = {"policy_id": "v10", "name": "Legacy"}
+        legacy = RulePolicy.from_dict(legacy_dict)
+        self.assertIsNone(legacy.basket_rebalance_band)
+        self.assertEqual(legacy.default_hk_fee_bps, Decimal("0"))
+        self.assertEqual(legacy.fx_spread_bps, Decimal("0"))
+        self.assertEqual(legacy.buy_scaling_mode, "truncate")
+
 
 if __name__ == "__main__":
     unittest.main()

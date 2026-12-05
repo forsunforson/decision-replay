@@ -29,7 +29,30 @@ from decision_replay.schema import (
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
+_TEN_THOUSAND = Decimal("10000")
 _SENTINEL = object()
+
+
+def effective_trade_fee_bps(ev: TransactionEvent, policy: RulePolicy) -> Decimal:
+    """Return single-side default fee rate (in bps) when ev.fee == 0."""
+    sym = (ev.symbol or "").upper()
+    if sym.endswith(".HK") or ev.currency == "HKD":
+        return max(_ZERO, policy.default_hk_fee_bps)
+    if sym.endswith((".SS", ".SH", ".SZ")) or ev.currency == "CNY":
+        return max(_ZERO, policy.default_cn_fee_bps)
+    if ev.currency == "USD":
+        return max(_ZERO, policy.default_us_fee_bps)
+    return _ZERO
+
+
+def effective_trade_fee_raw(ev: TransactionEvent, gross_raw: Decimal, policy: RulePolicy) -> Decimal:
+    """Return explicit ev.fee if > 0, else default market bps applied to gross_raw."""
+    if ev.fee > _ZERO:
+        return ev.fee
+    bps = effective_trade_fee_bps(ev, policy)
+    if bps <= _ZERO or gross_raw <= _ZERO:
+        return _ZERO
+    return gross_raw * bps / _TEN_THOUSAND
 
 
 
@@ -178,7 +201,8 @@ def evaluate_buy_interception(
         else to_decimal(_get_field(state_view, "fx_to_cny", _ONE), default="1")
     )
     gross_raw = ev.gross_amount if ev.gross_amount is not None else (ev.quantity * ev.price)
-    total_cost_cny = (gross_raw + ev.fee) * fx
+    eff_fee_raw = effective_trade_fee_raw(ev, gross_raw, policy)
+    total_cost_cny = (gross_raw + eff_fee_raw) * fx
 
 
     # BEL-011: Forbid high-valuation horizontal swap within swap_window_days
@@ -246,8 +270,13 @@ def evaluate_buy_interception(
                 return ("EXECUTE", ev.quantity, [])
 
             max_spendable_cny = free_cash_cny + max_from_basket_cny
-            fee_cny = ev.fee * fx
-            unit_cost_cny = ev.price * fx
+            if ev.fee > _ZERO:
+                fee_cny = ev.fee * fx
+                unit_cost_cny = ev.price * fx
+            else:
+                fee_cny = _ZERO
+                fee_rate = effective_trade_fee_bps(ev, policy) / _TEN_THOUSAND
+                unit_cost_cny = ev.price * fx * (_ONE + fee_rate)
 
             if unit_cost_cny <= _ZERO or max_spendable_cny <= fee_cny:
                 approved_qty = _ZERO

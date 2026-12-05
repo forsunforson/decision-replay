@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "decision-replay"
-version = "0.1.0"
+version = "1.1.0"
 description = "Counterfactual decision backtesting & replay engine for concentrated value investing"
 requires-python = ">=3.11"
 dependencies = []

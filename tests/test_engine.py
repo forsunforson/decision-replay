@@ -14,7 +14,7 @@ from decimal import Decimal
 import unittest
 
 
-from decision_replay.engine import MarketData, replay_branch, run_forks
+from decision_replay.engine import MarketData, infer_missing_deposits, replay_branch, run_forks
 from decision_replay.rules import (
     LedgerStateView,
     evaluate_buy_interception,
@@ -1080,6 +1080,377 @@ class TestCoreLedgerEngine(unittest.TestCase):
         r_cap = replay_branch(events, [], opening, market, _make_fork(fork_date=date(2025, 1, 1), policy=p_cap))
         self.assertEqual(r_cap.snapshots[-1].basket_cny, Decimal("3000000"))
         self.assertEqual(r_cap.final_holdings["0700.HK"].shares, Decimal("40000"))
+
+
+    def test_21_main_dividend_and_in_specie_frac_cash_no_drawdown_pollution(self) -> None:
+        """19. 主仓现金分红与实物分派碎股折现扣减 daily_main_net_flow_cny，除息日不误算主仓回撤."""
+        market = MarketData(
+            prices=[
+                PricePoint(date(2025, 6, 1), "DIV_CO.HK", Decimal("20"), "HKD"),
+                PricePoint(date(2025, 6, 2), "DIV_CO.HK", Decimal("18"), "HKD"),  # -2 HKD ex-div drop
+            ],
+            fx_points=[FxPoint(date(2025, 6, 1), "HKD_CNY", Decimal("0.90"))],
+        )
+        opening = OpeningState(
+            as_of=date(2025, 6, 1),
+            holdings={"DIV_CO.HK": HoldingPosition("DIV_CO.HK", Decimal("1000"), Decimal("20"), "HKD", "MAIN_T1")},
+        )
+        # 2 HKD/share cash dividend lands in free cash on ex-div day
+        divs = [
+            TransactionEvent(
+                event_id="div_ex_1",
+                trade_date=date(2025, 6, 2),
+                event_type="CASH_DIVIDEND",
+                symbol="DIV_CO.HK",
+                track="MAIN_T1",
+                price=Decimal("2"),
+                currency="HKD",
+                extra={"tax_rate": "0"},
+            )
+        ]
+        res = replay_branch([], divs, opening, market, _make_fork(fork_date=date(2025, 6, 1)))
+        day2 = res.snapshots[-1]
+        self.assertEqual(day2.main_drawdown_pct, Decimal("0"))
+        self.assertEqual(day2.twr_index, Decimal("1"))
+        self.assertEqual(day2.free_cash_cny, Decimal("1800.00"))
+
+
+    def test_22_intraday_prev_dt_eliminates_lookahead_bias(self) -> None:
+        """20. 日内 SELL 封顶估值与 BUY 回撤检查均采用 prev_dt 估值，彻底消除日内前视偏差."""
+        market = MarketData(
+            prices=[
+                PricePoint(date(2025, 1, 1), "A.HK", Decimal("100"), "CNY"),
+                PricePoint(date(2025, 1, 1), "B.HK", Decimal("100"), "CNY"),
+                # On Day 2 EOD, A.HK crashes -50% to 50!
+                PricePoint(date(2025, 1, 2), "A.HK", Decimal("50"), "CNY"),
+                PricePoint(date(2025, 1, 2), "B.HK", Decimal("100"), "CNY"),
+            ],
+            fx_points=[],
+        )
+        opening = OpeningState(
+            as_of=date(2025, 1, 1),
+            basket_cash_cny=Decimal("2500000"),  # 500k excess above 2M floor
+            holdings={"A.HK": HoldingPosition("A.HK", Decimal("10000"), Decimal("100"), "CNY", "MAIN_T1")},
+        )
+        # On Day 2, try to buy B.HK (not A.HK). Because A.HK's -50% crash is only known at EOD dt,
+        # causal prev_dt valuation sees A.HK=100 (main_dd=0% > -35%), so deep-bear reflow MUST NOT trigger!
+        buy_b = TransactionEvent(
+            event_id="buy_b_day2",
+            trade_date=date(2025, 1, 2),
+            event_type="BUY",
+            symbol="B.HK",
+            track="MAIN_T1",
+            quantity=Decimal("1000"),
+            price=Decimal("100"),
+            currency="CNY",
+        )
+        pol = _baseline_policy(
+            basket_floor_cny=Decimal("2000000"),
+            basket_ratchet_enabled=True,
+            enforce_basket_floor_on_buy=True,
+            deep_bear_reflow_dd=Decimal("-0.35"),
+            allow_negative_cash_auto_deposit=False,
+        )
+        res = replay_branch([buy_b], [], opening, market, _make_fork(fork_date=date(2025, 1, 1), policy=pol))
+        self.assertNotIn("B.HK", res.final_holdings)
+        self.assertEqual(res.snapshots[-1].basket_cny, Decimal("2500000"))
+        self.assertFalse(any(l.rule_code == "BEL008_DEEP_BEAR_REFLOW" for l in res.interventions))
+
+
+    def test_23_stock_split_bonus_shares_and_validation_errors(self) -> None:
+        """21. STOCK_SPLIT 原生支持 bonus_shares 按 quantity 增股，缺必填字段抛出清晰 ValueError."""
+        market = MarketData(
+            prices=[
+                PricePoint(date(2024, 7, 10), "BANK_A.SZ", Decimal("15"), "CNY"),
+            ],
+            fx_points=[],
+        )
+        opening = OpeningState(
+            as_of=date(2024, 7, 10),
+            holdings={"BANK_A.SZ": HoldingPosition("BANK_A.SZ", Decimal("1000"), Decimal("19.50"), "CNY")},
+        )
+        bonus_ev = TransactionEvent(
+            event_id="bonus_300",
+            trade_date=date(2024, 7, 10),
+            event_type="STOCK_SPLIT",
+            symbol="BANK_A.SZ",
+            quantity=Decimal("300"),
+            currency="CNY",
+            extra={"share_receipt_kind": "bonus_shares"},
+        )
+        res = replay_branch([bonus_ev], [], opening, market, _make_fork(fork_date=date(2024, 7, 10)))
+        pos = res.final_holdings["BANK_A.SZ"]
+        self.assertEqual(pos.shares, Decimal("1300"))
+        self.assertAlmostEqual(float(pos.shares * pos.avg_cost_raw), 1000 * 19.50, places=4)
+
+        # Missing split_ratio without bonus_shares must raise ValueError (never silently drop shares)
+        bad_split = TransactionEvent(
+            event_id="bad_split",
+            trade_date=date(2024, 7, 10),
+            event_type="STOCK_SPLIT",
+            symbol="BANK_A.SZ",
+            quantity=Decimal("300"),
+            currency="CNY",
+            extra={},
+        )
+        with self.assertRaises(ValueError):
+            replay_branch([bad_split], [], opening, market, _make_fork(fork_date=date(2024, 7, 10)))
+
+        # Missing dist_symbol/dist_ratio on IN_SPECIE_DISTRIBUTION must raise ValueError
+        bad_dist = TransactionEvent(
+            event_id="bad_dist",
+            trade_date=date(2024, 7, 10),
+            event_type="IN_SPECIE_DISTRIBUTION",
+            symbol="BANK_A.SZ",
+            quantity=Decimal("100"),
+            currency="CNY",
+            extra={},
+        )
+        with self.assertRaises(ValueError):
+            replay_branch([bad_dist], [], opening, market, _make_fork(fork_date=date(2024, 7, 10)))
+
+
+    def test_24_basket_proportional_withdrawal_rebalance_band_and_t2_dividend(self) -> None:
+        """22. 蓄水池按比例赎回、偏离 ±10% EOD 再平衡、BASKET_T2 分红按目标权重入池不计外部流."""
+        market = MarketData(
+            prices=[
+                PricePoint(date(2025, 1, 1), "510880.SS", Decimal("10"), "CNY"),
+                PricePoint(date(2025, 1, 2), "510880.SS", Decimal("20"), "CNY"),  # ETF doubles -> weight drifts to 66.7%
+                PricePoint(date(2025, 1, 3), "510880.SS", Decimal("20"), "CNY"),
+                PricePoint(date(2025, 1, 1), "MAIN.HK", Decimal("100"), "CNY"),
+                PricePoint(date(2025, 1, 2), "MAIN.HK", Decimal("100"), "CNY"),
+                PricePoint(date(2025, 1, 3), "MAIN.HK", Decimal("50"), "CNY"),
+            ],
+            fx_points=[],
+        )
+        opening = OpeningState(
+            as_of=date(2025, 1, 1),
+            basket_cash_cny=Decimal("2000000"),  # 100w cash + 100w ETF (100k units @ 10)
+            holdings={"MAIN.HK": HoldingPosition("MAIN.HK", Decimal("1000"), Decimal("100"), "CNY", "MAIN_T1")},
+        )
+        # Day 2: ETF doubles -> 100w cash + 200w ETF = 300w (66.7% ETF > 50% + 10% band) -> rebalances to 150w cash + 150w ETF!
+        # Day 3: Deep bear (-50%), withdraw 50w excess from basket -> proportional draw leaves 125w cash + 125w ETF = 250w!
+        # Plus a BASKET_T2 dividend of 10w on Day 3 -> deploys 50/50 without distorting TWR!
+        events = [
+            TransactionEvent(
+                event_id="buy_deep",
+                trade_date=date(2025, 1, 3),
+                event_type="BUY",
+                symbol="MAIN.HK",
+                track="MAIN_T1",
+                quantity=Decimal("10000"),  # 500k CNY
+                price=Decimal("50"),
+                currency="CNY",
+            ),
+            TransactionEvent(
+                event_id="div_t2",
+                trade_date=date(2025, 1, 3),
+                event_type="CASH_DIVIDEND",
+                symbol=None,
+                track="BASKET_T2",
+                gross_amount=Decimal("100000"),
+                currency="CNY",
+            ),
+        ]
+        pol = RulePolicy(
+            policy_id="rebal_50_50",
+            name="50/50 Rebalanced",
+            basket_floor_cny=Decimal("2000000"),
+            basket_ratchet_enabled=True,
+            enforce_basket_floor_on_buy=True,
+            deep_bear_reflow_dd=Decimal("-0.35"),
+            basket_proxy_symbol="510880.SS",
+            basket_proxy_currency="CNY",
+            basket_proxy_weight=Decimal("0.5"),
+            basket_rebalance_band=Decimal("0.10"),
+            allow_negative_cash_auto_deposit=False,
+        )
+        res = replay_branch(events, [], opening, market, _make_fork(fork_date=date(2025, 1, 1), policy=pol))
+        self.assertTrue(any(l.rule_code == "BASKET_REBALANCE" for l in res.interventions))
+        # Day 3: 300w + 10w T2 div - 50w buy draw = 260w basket
+        self.assertAlmostEqual(float(res.snapshots[-1].basket_cny), 2600000.0, places=2)
+
+
+    def test_25_trading_friction_fx_spread_etf_drag_and_debt_interest(self) -> None:
+        """23. 默认交易摩擦 bps、跨币种换汇点差、ETF 年化拖累、负现金归入负债与按日计息."""
+        market = MarketData(
+            prices=[
+                PricePoint(date(2025, 1, 1), "0700.HK", Decimal("100"), "HKD"),
+                PricePoint(date(2026, 1, 1), "0700.HK", Decimal("100"), "HKD"),
+                PricePoint(date(2025, 1, 1), "3110.HK", Decimal("10"), "HKD"),
+                PricePoint(date(2026, 1, 1), "3110.HK", Decimal("10"), "HKD"),
+            ],
+            fx_points=[FxPoint(date(2025, 1, 1), "HKD_CNY", Decimal("1.0"))],
+        )
+        # Case A: HK stock buy with fee=0 & default_hk_fee_bps=15 + fx_spread_bps=25 from CNY cash
+        opening = OpeningState(
+            as_of=date(2025, 1, 1),
+            cash={"CNY": Decimal("50000"), "HKD": Decimal("0"), "USD": Decimal("0")},
+            basket_cash_cny=Decimal("100000"),
+            liabilities={"CNY": Decimal("100000"), "HKD": Decimal("0"), "USD": Decimal("0")},
+        )
+        buy_ev = TransactionEvent(
+            event_id="buy_hk_fric",
+            trade_date=date(2025, 1, 1),
+            event_type="BUY",
+            symbol="0700.HK",
+            track="MAIN_T1",
+            quantity=Decimal("1000"),  # 100,000 HKD; exceeds 50k CNY -> overdraft!
+            price=Decimal("100"),
+            currency="HKD",
+            fee=Decimal("0"),
+        )
+        pol = RulePolicy(
+            policy_id="fric",
+            name="With Friction",
+            basket_floor_cny=Decimal("100000"),
+            basket_ratchet_enabled=True,
+            enforce_basket_floor_on_buy=False,
+            allow_negative_cash_auto_deposit=False,
+            default_hk_fee_bps=Decimal("15"),
+            fx_spread_bps=Decimal("25"),
+            basket_proxy_symbol="3110.HK",
+            basket_proxy_currency="HKD",
+            basket_proxy_weight=Decimal("1.0"),
+            basket_proxy_fee_bps=Decimal("5"),
+            basket_proxy_annual_drag=Decimal("0.008"),
+            debt_annual_interest_rate=Decimal("0.04"),
+        )
+        # Use enforce_basket_floor_on_buy=True so buy doesn't drain basket, instead creates overdraft in HKD
+        pol_ov = RulePolicy(
+            policy_id="fric_ov",
+            name="With Friction Overdraft",
+            basket_floor_cny=Decimal("200000"),
+            basket_ratchet_enabled=False,
+            enforce_basket_floor_on_buy=False,
+            allow_negative_cash_auto_deposit=False,
+            default_hk_fee_bps=Decimal("15"),
+            fx_spread_bps=Decimal("25"),
+            basket_proxy_symbol="3110.HK",
+            basket_proxy_currency="HKD",
+            basket_proxy_weight=Decimal("1.0"),
+            basket_proxy_fee_bps=Decimal("5"),
+            basket_proxy_annual_drag=Decimal("0.008"),
+            debt_annual_interest_rate=Decimal("0.04"),
+        )
+        # First test basket drag & fee + debt interest cleanly with no trade
+        res_clean = replay_branch([], [], opening, market, _make_fork(fork_date=date(2025, 1, 1), policy=pol_ov))
+        d1, d2 = res_clean.snapshots[0], res_clean.snapshots[1]
+        # Basket init: 100k * (1 - 0.0005 - 0.0025) = 99,700; after 365d @ 0.8% drag = 99,700 * 0.992 = 98,902.4
+        self.assertAlmostEqual(float(d1.basket_cny), 99700.0, places=2)
+        self.assertAlmostEqual(float(d2.basket_cny), 99700.0 * 0.992, places=2)
+        # Liability: 100k -> 104k after 1 year @ 4%
+        self.assertAlmostEqual(float(d2.liabilities_cny), 104000.0, places=2)
+
+        # Now test HK trade fee + FX spread + negative cash moved to liabilities_cny (free_cash_cny >= 0, dry_powder >= 0)
+        opening_b = OpeningState(
+            as_of=date(2025, 1, 1),
+            cash={"CNY": Decimal("50000"), "HKD": Decimal("0"), "USD": Decimal("0")},
+            basket_cash_cny=Decimal("0"),
+        )
+        res_trade = replay_branch([buy_ev], [], opening_b, market, _make_fork(fork_date=date(2025, 1, 1), policy=pol_ov))
+        # Fee = 100,000 * 15/10000 = 150 HKD -> total cost = 100,150 HKD.
+        # 50,000 CNY covers 50,000 / 1.0025 = 49,875.3117 HKD -> HKD overdraft = 50,274.6883 HKD -> liabilities_cny!
+        self.assertEqual(res_trade.executed_events[0].fee, Decimal("150"))
+        self.assertEqual(res_trade.snapshots[0].free_cash_cny, Decimal("0"))
+        self.assertGreaterEqual(res_trade.snapshots[0].dry_powder_ratio, Decimal("0"))
+        self.assertAlmostEqual(float(res_trade.snapshots[0].liabilities_cny), 100150.0 - 50000.0 / 1.0025, places=2)
+        # Overdraft accrues 4% interest over 365 days
+        self.assertAlmostEqual(
+            float(res_trade.snapshots[1].liabilities_cny),
+            float(res_trade.snapshots[0].liabilities_cny) * 1.04,
+            places=2,
+        )
+
+
+    def test_26_buy_scaling_mode_proportional_and_infer_missing_deposits(self) -> None:
+        """24. 等比例缩放买单模式 (proportional) 与统一缺口入金推导 (infer_missing_deposits)."""
+        market = MarketData(
+            prices=[
+                PricePoint(date(2025, 1, 1), "A.HK", Decimal("100"), "CNY"),
+                PricePoint(date(2025, 1, 2), "A.HK", Decimal("100"), "CNY"),
+                PricePoint(date(2025, 1, 3), "A.HK", Decimal("100"), "CNY"),
+                PricePoint(date(2025, 1, 1), "B.HK", Decimal("100"), "CNY"),
+                PricePoint(date(2025, 1, 2), "B.HK", Decimal("100"), "CNY"),
+                PricePoint(date(2025, 1, 3), "B.HK", Decimal("100"), "CNY"),
+            ],
+            fx_points=[],
+        )
+        # Opening has 0 cash, 1000 shares A.HK (100k); Day 1 buys 1000 A.HK (100k gap!)
+        opening = OpeningState(
+            as_of=date(2025, 1, 1),
+            basket_cash_cny=Decimal("200000"),
+            holdings={"A.HK": HoldingPosition("A.HK", Decimal("1000"), Decimal("100"), "CNY")},
+        )
+        events = [
+            TransactionEvent(
+                event_id="buy_gap",
+                trade_date=date(2025, 1, 1),
+                event_type="BUY",
+                symbol="A.HK",
+                track="MAIN_T1",
+                quantity=Decimal("1000"),
+                price=Decimal("100"),
+                currency="CNY",
+            ),
+            TransactionEvent(
+                event_id="sell_half",
+                trade_date=date(2025, 1, 2),
+                event_type="SELL",
+                symbol="A.HK",
+                track="MAIN_T1",
+                quantity=Decimal("1000"),  # 100k proceeds -> 50% skim = 50k to basket, 50k free cash
+                price=Decimal("100"),
+                currency="CNY",
+            ),
+            TransactionEvent(
+                event_id="buy_b",
+                trade_date=date(2025, 1, 3),
+                event_type="BUY",
+                symbol="B.HK",
+                track="MAIN_T1",
+                quantity=Decimal("1000"),  # main buys 1000; skim_50 proportional scales down cleanly
+                price=Decimal("100"),
+                currency="CNY",
+            ),
+        ]
+        # Step 1: Infer unified missing deposits from main
+        inferred = infer_missing_deposits(events, [], opening, market)
+        self.assertEqual(len(inferred), 1)
+        self.assertEqual(inferred[0].gross_amount, Decimal("100000"))
+
+        unified_events = events + inferred
+        forks = [
+            _make_fork(
+                "main",
+                fork_date=date(2025, 1, 1),
+                policy=_baseline_policy(
+                    basket_floor_cny=Decimal("200000"),
+                    allow_negative_cash_auto_deposit=False,
+                ),
+            ),
+            _make_fork(
+                "skim_prop",
+                fork_date=date(2025, 1, 1),
+                policy=RulePolicy(
+                    policy_id="skim_prop",
+                    name="Skim 50% Proportional",
+                    basket_floor_cny=Decimal("200000"),
+                    basket_ratchet_enabled=True,
+                    enforce_basket_floor_on_buy=True,
+                    basket_ratchet_inflow_ratio=Decimal("0.50"),
+                    allow_negative_cash_auto_deposit=False,
+                    buy_scaling_mode="proportional",
+                ),
+            ),
+        ]
+        res = run_forks(unified_events, [], opening, market, forks)
+        # Main buys 100% of buy_gap and buy_b with auto_deposit=False!
+        self.assertEqual(res["main"].final_holdings["B.HK"].shares, Decimal("1000"))
+        # Proportional skim scales buy_b down based on active sleeve ratio (150k / 200k = 0.75 -> 750, then basket floor caps at 50k free cash -> 500)
+        self.assertLess(res["skim_prop"].final_holdings["B.HK"].shares, Decimal("1000"))
+        self.assertGreater(res["skim_prop"].final_holdings["B.HK"].shares, Decimal("0"))
+        self.assertEqual(res["skim_prop"].snapshots[-1].basket_cny, Decimal("250000"))
 
 
 if __name__ == "__main__":

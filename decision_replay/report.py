@@ -26,6 +26,7 @@ from decision_replay.schema import (
     CLedgerRow,
     ReplaySnapshot,
     RuleInterventionLog,
+    RulePolicy,
 )
 
 
@@ -309,6 +310,8 @@ def _build_nav_structure_chart(
     results: dict[str, BranchResult],
     color_map: dict[str, str],
     baseline_id: str,
+    living_pool_floor_cny: float = LIVING_POOL_FLOOR_CNY,
+    basket_floor_cny: float = BASKET_FLOOR_CNY,
 ) -> Any:
     """Chart 2: Absolute NAV (CNY) + 3-tier capital structure stacked area + floor lines."""
     fig = go.Figure()
@@ -391,24 +394,26 @@ def _build_nav_structure_chart(
     total_traces = len(fig.data)
 
 
-    fig.add_hline(
-        y=LIVING_POOL_FLOOR_CNY,
-        line_dash="dash",
-        line_color="#059669",
-        line_width=1.4,
-        annotation_text="生活池底线 ¥1,200,000",
-        annotation_position="top left",
-        annotation_font={"size": 11, "color": "#059669"},
-    )
-    fig.add_hline(
-        y=BASKET_FLOOR_CNY,
-        line_dash="dash",
-        line_color="#2563eb",
-        line_width=1.4,
-        annotation_text="篮子底线 ¥2,000,000",
-        annotation_position="top left",
-        annotation_font={"size": 11, "color": "#2563eb"},
-    )
+    if living_pool_floor_cny > 0:
+        fig.add_hline(
+            y=living_pool_floor_cny,
+            line_dash="dash",
+            line_color="#059669",
+            line_width=1.4,
+            annotation_text=f"生活池底线 ¥{living_pool_floor_cny:,.0f}",
+            annotation_position="top left",
+            annotation_font={"size": 11, "color": "#059669"},
+        )
+    if basket_floor_cny > 0:
+        fig.add_hline(
+            y=basket_floor_cny,
+            line_dash="dash",
+            line_color="#2563eb",
+            line_width=1.4,
+            annotation_text=f"篮子底线 ¥{basket_floor_cny:,.0f}",
+            annotation_position="top left",
+            annotation_font={"size": 11, "color": "#2563eb"},
+        )
 
 
     layout = _base_layout("图 2 · 绝对总净值（CNY）与三层资金结构堆叠", "金额 (CNY)", height=470)
@@ -463,6 +468,7 @@ def _build_underwater_chart(
     results: dict[str, BranchResult],
     color_map: dict[str, str],
     baseline_id: str,
+    forced_review_dd_pct: float = FORCED_REVIEW_DD_PCT,
 ) -> Any:
     """Chart 3: Multi-branch underwater drawdown area chart + -40% forced review line."""
     fig = go.Figure()
@@ -496,11 +502,11 @@ def _build_underwater_chart(
 
 
     fig.add_hline(
-        y=FORCED_REVIEW_DD_PCT,
+        y=forced_review_dd_pct,
         line_dash="dash",
         line_color="#dc2626",
         line_width=1.6,
-        annotation_text="强制复核警戒线 (-40%)",
+        annotation_text=f"强制复核警戒线 ({forced_review_dd_pct:.0f}%)",
         annotation_position="bottom left",
         annotation_font={"size": 11, "color": "#dc2626"},
     )
@@ -838,10 +844,17 @@ def _render_c_ledger_tables(
                   <td class="pos">{item['saved_count']}</td>
                   <td class="neg">{item['missed_count']}</td>
                   <td>{_fmt_pct(item['win_rate'])}</td>
+                  <td>{_fmt_cny(item['total_sell_cny'])}</td>
+                  <td class="{_sign_class(item['avg_hedge_rate'])}">{_fmt_pct(item['avg_hedge_rate'], signed=True)}</td>
                   <td class="{_sign_class(item['net_effect_cny'])}"><strong>{_fmt_cny(item['net_effect_cny'], signed=True)}</strong></td>
                 </tr>
                 """
             )
+        total_sell_m = sum(
+            (r.sell_value_cny if r.sell_value_cny is not None else r.sell_price_raw * r.quantity * (r.sell_fx or Decimal("1")) for r in m.c_ledger_rows),
+            Decimal("0"),
+        )
+        avg_hedge_m = (m.c_ledger_net_effect_cny / total_sell_m) if total_sell_m > 0 else Decimal("0")
         subtotal_rows_html.append(
             f"""
             <tr class="row-subtotal">
@@ -851,6 +864,8 @@ def _render_c_ledger_tables(
               <td class="pos">{sum(1 for r in m.c_ledger_rows if r.net_effect_cny > 0)}</td>
               <td class="neg">{sum(1 for r in m.c_ledger_rows if r.net_effect_cny < 0)}</td>
               <td>{_fmt_pct(Decimal(sum(1 for r in m.c_ledger_rows if r.net_effect_cny > 0)) / Decimal(len(m.c_ledger_rows)))}</td>
+              <td>{_fmt_cny(total_sell_m)}</td>
+              <td class="{_sign_class(avg_hedge_m)}">{_fmt_pct(avg_hedge_m, signed=True)}</td>
               <td class="{_sign_class(m.c_ledger_net_effect_cny)}"><strong>{_fmt_cny(m.c_ledger_net_effect_cny, signed=True)}</strong></td>
             </tr>
             """
@@ -898,6 +913,8 @@ def _render_c_ledger_tables(
             <th>卖对笔数 (+)</th>
             <th>卖飞笔数 (-)</th>
             <th>卖出胜率</th>
+            <th>总卖出额 (CNY)</th>
+            <th>平均避险率</th>
             <th>C 账净效果小计 (CNY)</th>
           </tr>
         </thead>
@@ -943,6 +960,11 @@ def generate_comparison_html(
     title: str = "Decision Replay · 平行宇宙决策回测报告",
     baseline_id: str = "main",
     include_plotlyjs: str | bool = "cdn",
+    *,
+    policy: Optional[RulePolicy] = None,
+    living_pool_floor_cny: Optional[Decimal] = None,
+    basket_floor_cny: Optional[Decimal] = None,
+    main_dd_review_alert: Optional[Decimal] = None,
 ) -> Path:
     """Generate a self-contained, responsive interactive Plotly HTML comparison report."""
     go, pio = _import_plotly()
@@ -960,10 +982,41 @@ def generate_comparison_html(
     summary_rows = build_comparison_summary(metrics_list, baseline_id=effective_baseline_id)
     baseline_name = metrics[effective_baseline_id].name
 
+    eff_living_floor = float(
+        living_pool_floor_cny
+        if living_pool_floor_cny is not None
+        else (policy.living_pool_floor_cny if policy is not None else LIVING_POOL_FLOOR_CNY)
+    )
+    eff_basket_floor = float(
+        basket_floor_cny
+        if basket_floor_cny is not None
+        else (policy.basket_floor_cny if policy is not None else BASKET_FLOOR_CNY)
+    )
+    eff_dd_alert_pct = (
+        float(main_dd_review_alert) * 100.0
+        if main_dd_review_alert is not None
+        else (float(policy.main_dd_review_alert) * 100.0 if policy is not None else FORCED_REVIEW_DD_PCT)
+    )
+
 
     fig_twr = _build_twr_chart(go, ordered_ids, results, color_map, effective_baseline_id)
-    fig_nav = _build_nav_structure_chart(go, ordered_ids, results, color_map, effective_baseline_id)
-    fig_uw = _build_underwater_chart(go, ordered_ids, results, color_map, effective_baseline_id)
+    fig_nav = _build_nav_structure_chart(
+        go,
+        ordered_ids,
+        results,
+        color_map,
+        effective_baseline_id,
+        living_pool_floor_cny=eff_living_floor,
+        basket_floor_cny=eff_basket_floor,
+    )
+    fig_uw = _build_underwater_chart(
+        go,
+        ordered_ids,
+        results,
+        color_map,
+        effective_baseline_id,
+        forced_review_dd_pct=eff_dd_alert_pct,
+    )
     fig_dp = _build_dry_powder_chart(go, ordered_ids, results, color_map, effective_baseline_id)
 
 
@@ -1313,7 +1366,7 @@ def generate_comparison_html(
 
     <section class="section" id="section-nav-structure">
       <h2 class="section-title">3. 绝对总净值（CNY）与三层资金结构堆叠图</h2>
-      <p class="section-desc">展示生活池、篮子（T2）、主仓权益（T1）、自由现金与负债结构，并叠加 ¥1,200,000 生活池底线与 ¥2,000,000 篮子底线参考虚线。</p>
+      <p class="section-desc">展示生活池、篮子（T2）、主仓权益（T1）、自由现金与负债结构，并按策略配置叠加生活池底线（¥{eff_living_floor:,.0f}）与篮子底线（¥{eff_basket_floor:,.0f}）参考虚线。</p>
       <div class="chart-box">{chart2_html}</div>
     </section>
 

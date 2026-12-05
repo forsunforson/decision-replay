@@ -24,13 +24,16 @@ from decision_replay.metrics import (
     compute_branch_xirr,
     compute_c_ledger,
     compute_xirr,
+    compute_xirr_with_diagnostics,
     summarize_c_ledger_by_category,
+    summarize_c_ledger_overall,
 )
 from decision_replay.report import generate_comparison_html
 from decision_replay.schema import (
     BranchResult,
     ReplaySnapshot,
     RuleInterventionLog,
+    RulePolicy,
     TransactionEvent,
 )
 
@@ -115,7 +118,7 @@ class TestMetricsAndReport(unittest.TestCase):
             _make_snapshot(d0 + timedelta(days=365), nav_cny="6000000", twr_index="1.20", twr_drawdown_pct="-0.10"),
         ]
         res = _make_branch_result(snaps)
-        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps])
+        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps], risk_free_rate=Decimal("0"))
 
 
         expected_ulcer = math.sqrt((0**2 + (-10) ** 2 + (-20) ** 2 + (-10) ** 2) / 4.0)
@@ -138,7 +141,7 @@ class TestMetricsAndReport(unittest.TestCase):
             _make_snapshot(d0 + timedelta(days=365), twr_index="1.15", twr_drawdown_pct="0"),
         ]
         res = _make_branch_result(snaps)
-        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps])
+        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps], risk_free_rate=Decimal("0"))
         self.assertEqual(m.ulcer_index, Decimal("0"))
         self.assertEqual(m.martin_ratio, Decimal("0"))
         self.assertEqual(m.max_underwater_days, 0)
@@ -164,7 +167,7 @@ class TestMetricsAndReport(unittest.TestCase):
             _make_snapshot(date(2025, 2, 7), twr_drawdown_pct="-0.08"),
         ]
         res = _make_branch_result(snaps)
-        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps])
+        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps], risk_free_rate=Decimal("0"))
         self.assertEqual(m.max_underwater_days, 16)
 
 
@@ -179,7 +182,7 @@ class TestMetricsAndReport(unittest.TestCase):
             _make_snapshot(d0 + timedelta(days=4), main_drawdown_pct="-0.42", dry_powder_ratio="0.12"),
         ]
         res = _make_branch_result(snaps)
-        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps])
+        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps], risk_free_rate=Decimal("0"))
 
 
         self.assertEqual(m.avg_dry_powder_during_dd30, Decimal("0.18"))
@@ -195,7 +198,7 @@ class TestMetricsAndReport(unittest.TestCase):
             _make_snapshot(d0 + timedelta(days=20), main_drawdown_pct="-0.29", dry_powder_ratio="0.20"),
         ]
         res = _make_branch_result(snaps)
-        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps])
+        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps], risk_free_rate=Decimal("0"))
 
 
         self.assertIsNone(m.avg_dry_powder_during_dd30)
@@ -550,6 +553,129 @@ class TestMetricsAndReport(unittest.TestCase):
         xr = compute_branch_xirr(br)
         self.assertIsNotNone(xr)
         self.assertAlmostEqual(float(xr), 0.15, places=4)
+
+    def test_15_martin_ratio_default_risk_free_rate_2pct(self) -> None:
+        """Default Martin Ratio deducts 2% risk-free rate: (cagr - 0.02) * 100 / ulcer."""
+        d0 = date(2024, 1, 1)
+        snaps = [
+            _make_snapshot(d0, twr_index="1.00", twr_drawdown_pct="0"),
+            _make_snapshot(d0 + timedelta(days=100), twr_index="0.90", twr_drawdown_pct="-0.10"),
+            _make_snapshot(d0 + timedelta(days=200), twr_index="0.80", twr_drawdown_pct="-0.20"),
+            _make_snapshot(d0 + timedelta(days=365), nav_cny="6000000", twr_index="1.20", twr_drawdown_pct="-0.10"),
+        ]
+        res = _make_branch_result(snaps)
+        m = compute_branch_metrics(res, {}, {}, [s.snap_date for s in snaps])
+        expected_ulcer = math.sqrt((0**2 + (-10) ** 2 + (-20) ** 2 + (-10) ** 2) / 4.0)
+        expected_martin = ((0.20 - 0.02) * 100.0) / expected_ulcer
+        self.assertAlmostEqual(float(m.martin_ratio), expected_martin, places=9)
+
+    def test_16_c_ledger_dual_fx_and_dividend_split_adjustment(self) -> None:
+        """C-ledger uses dual-date FX and adj_factor/corporate_actions to eliminate fake ex-div gains."""
+        sell_d = date(2025, 6, 1)
+        div_d = date(2025, 6, 12)
+        eval_d = date(2026, 6, 1)
+        sell_ev = TransactionEvent(
+            event_id="sell_div_co",
+            trade_date=sell_d,
+            event_type="SELL",
+            symbol="DIV_CO.HK",
+            quantity=Decimal("1000"),
+            price=Decimal("20"),
+            currency="HKD",
+            sell_reason_cat="减仓",
+        )
+        # Raw price drops 20 -> 18 solely due to 2 HKD dividend (0% true price change), while HKD falls 0.95 -> 0.90
+        prices = {(sell_d, "DIV_CO.HK"): Decimal("20"), (eval_d, "DIV_CO.HK"): Decimal("18")}
+        fx = {(sell_d, "HKD_CNY"): Decimal("0.95"), (eval_d, "HKD_CNY"): Decimal("0.90")}
+        # Via corporate_actions: eval_price_adj = 18 + 2 = 20
+        div_ca = [
+            TransactionEvent(
+                event_id="div1",
+                trade_date=div_d,
+                event_type="CASH_DIVIDEND",
+                symbol="DIV_CO.HK",
+                price=Decimal("2"),
+                currency="HKD",
+            )
+        ]
+        rows_ca = compute_c_ledger([sell_ev], prices, fx, [sell_d, eval_d], corporate_actions=div_ca)
+        self.assertEqual(len(rows_ca), 1)
+        # Sell CNY = 1000 * 20 * 0.95 = 19,000; Eval CNY = 1000 * 20 * 0.90 = 18,000 -> +1,000 pure FX gain!
+        self.assertEqual(rows_ca[0].eval_price_adj, Decimal("20"))
+        self.assertEqual(rows_ca[0].net_effect_cny, Decimal("1000.00"))
+        self.assertEqual(rows_ca[0].price_change_pct, Decimal("0"))
+
+        # Via adj_factor_lookup: adj_eval / adj_sell = 20 / 18
+        adj_lookup = {
+            (sell_d, "DIV_CO.HK"): Decimal("0.90"),
+            (eval_d, "DIV_CO.HK"): Decimal("1.00"),
+        }
+        rows_adj = compute_c_ledger([sell_ev], prices, fx, [sell_d, eval_d], adj_factor_lookup=adj_lookup)
+        self.assertAlmostEqual(float(rows_adj[0].eval_price_adj), 20.0, places=6)
+        self.assertAlmostEqual(float(rows_adj[0].net_effect_cny), 1000.0, places=4)
+
+    def test_17_c_ledger_dedup_and_hedge_rate_breaks_churn_illusion(self) -> None:
+        """High-frequency round-tripping cannot triple-count C-ledger after FIFO net-sell deduplication."""
+        d1, d2, d3, d4, d5 = date(2025, 1, 1), date(2025, 1, 5), date(2025, 1, 10), date(2025, 1, 15), date(2025, 1, 20)
+        d_eval = date(2026, 1, 1)
+        events = [
+            TransactionEvent("s1", d1, "SELL", "TECH_A.HK", quantity=Decimal("10000"), price=Decimal("50"), currency="CNY"),
+            TransactionEvent("b1", d2, "BUY", "TECH_A.HK", quantity=Decimal("10000"), price=Decimal("50"), currency="CNY"),
+            TransactionEvent("s2", d3, "SELL", "TECH_A.HK", quantity=Decimal("10000"), price=Decimal("50"), currency="CNY"),
+            TransactionEvent("b2", d4, "BUY", "TECH_A.HK", quantity=Decimal("10000"), price=Decimal("50"), currency="CNY"),
+            TransactionEvent("s3", d5, "SELL", "TECH_A.HK", quantity=Decimal("10000"), price=Decimal("50"), currency="CNY"),
+        ]
+        prices = {(d_eval, "TECH_A.HK"): Decimal("30")}
+        rows = compute_c_ledger(events, prices, {}, [d1, d_eval], horizon_days=365)
+        overall = summarize_c_ledger_overall(rows, executed_events=events)
+        # Naive gross sum = 3 * 200k = 600k on 1.5M sell notional (40% hedge rate)
+        self.assertEqual(overall["total_sell_cny"], Decimal("1500000"))
+        self.assertEqual(overall["gross_net_effect_cny"], Decimal("600000"))
+        self.assertEqual(overall["avg_hedge_rate"], Decimal("0.4"))
+        # Deduped net-sell effect = ONLY 200k (the final un-rebought 10k shares)!
+        self.assertEqual(overall["dedup_net_effect_cny"], Decimal("200000"))
+        self.assertEqual(overall["reentry_adjusted_effect_cny"], Decimal("200000"))
+        self.assertAlmostEqual(float(overall["rebought_notional_ratio"]), 2.0 / 3.0, places=6)
+
+    def test_18_xirr_fine_grid_and_multi_root_diagnostics(self) -> None:
+        """Fine-grid XIRR detects multiple roots for sign-flipping cashflows (10% and 20%)."""
+        # -100 + 230/(1+r) - 132/(1+r)^2 = 0  =>  r = 0.10 and r = 0.20 (exact 365-day spacing)
+        d0 = date(2025, 1, 1)
+        cfs = [
+            (d0, Decimal("-100")),
+            (d0 + timedelta(days=365), Decimal("230")),
+            (d0 + timedelta(days=730), Decimal("-132")),
+        ]
+        selected, roots, has_multi = compute_xirr_with_diagnostics(cfs)
+        self.assertTrue(has_multi)
+        self.assertEqual(len(roots), 2)
+        self.assertAlmostEqual(float(roots[0]), 0.10, places=2)
+        self.assertAlmostEqual(float(roots[1]), 0.20, places=2)
+        self.assertAlmostEqual(float(selected), 0.10, places=2)
+
+    def test_19_policy_driven_floors_in_metrics_and_report(self) -> None:
+        """Metrics and HTML report read floors from RulePolicy instead of hardcoded 1.2M / 2.0M."""
+        d0 = date(2025, 1, 1)
+        snaps = [_make_snapshot(d0, living_pool_cny="600000", basket_cny="900000")]
+        pol = RulePolicy(
+            policy_id="custom_floor",
+            name="Custom Floor",
+            living_pool_floor_cny=Decimal("500000"),
+            basket_floor_cny=Decimal("1000000"),
+            main_dd_review_alert=Decimal("-0.35"),
+        )
+        res = _make_branch_result(snaps)
+        m = compute_branch_metrics(res, {}, {}, [d0], policy=pol)
+        self.assertEqual(m.living_pool_breach_days, 0)
+        self.assertEqual(m.basket_floor_breach_days, 1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "custom_floor.html"
+            generate_comparison_html({"main": res}, {"main": m}, out_path, policy=pol)
+            html_text = out_path.read_text(encoding="utf-8")
+            self.assertIn("¥500,000", html_text)
+            self.assertIn("¥1,000,000", html_text)
+            self.assertIn("-35%", html_text)
 
 
 if __name__ == "__main__":

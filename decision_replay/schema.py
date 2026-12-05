@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 Currency = Literal["CNY", "HKD", "USD"]
 Track = Literal["LIVING_POOL", "BASKET_T2", "MAIN_T1", "VC_T3"]
@@ -266,6 +266,15 @@ class RulePolicy:
     basket_ratchet_inflow_ratio: Decimal = Decimal("1")
     basket_ratchet_cap_nav_pct: Optional[Decimal] = None
     basket_ratchet_cap_cny: Optional[Decimal] = None
+    basket_rebalance_band: Optional[Decimal] = None
+    default_hk_fee_bps: Decimal = Decimal("0")
+    default_cn_fee_bps: Decimal = Decimal("0")
+    default_us_fee_bps: Decimal = Decimal("0")
+    fx_spread_bps: Decimal = Decimal("0")
+    basket_proxy_fee_bps: Decimal = Decimal("0")
+    basket_proxy_annual_drag: Decimal = Decimal("0")
+    debt_annual_interest_rate: Decimal = Decimal("0")
+    buy_scaling_mode: Literal["truncate", "proportional"] = "truncate"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -291,6 +300,15 @@ class RulePolicy:
             "basket_ratchet_inflow_ratio": str(self.basket_ratchet_inflow_ratio),
             "basket_ratchet_cap_nav_pct": str(self.basket_ratchet_cap_nav_pct) if self.basket_ratchet_cap_nav_pct is not None else None,
             "basket_ratchet_cap_cny": str(self.basket_ratchet_cap_cny) if self.basket_ratchet_cap_cny is not None else None,
+            "basket_rebalance_band": str(self.basket_rebalance_band) if self.basket_rebalance_band is not None else None,
+            "default_hk_fee_bps": str(self.default_hk_fee_bps),
+            "default_cn_fee_bps": str(self.default_cn_fee_bps),
+            "default_us_fee_bps": str(self.default_us_fee_bps),
+            "fx_spread_bps": str(self.fx_spread_bps),
+            "basket_proxy_fee_bps": str(self.basket_proxy_fee_bps),
+            "basket_proxy_annual_drag": str(self.basket_proxy_annual_drag),
+            "debt_annual_interest_rate": str(self.debt_annual_interest_rate),
+            "buy_scaling_mode": self.buy_scaling_mode,
         }
 
     @classmethod
@@ -318,6 +336,15 @@ class RulePolicy:
             basket_ratchet_inflow_ratio=to_decimal(d.get("basket_ratchet_inflow_ratio", "1"), default="1"),
             basket_ratchet_cap_nav_pct=to_decimal(d["basket_ratchet_cap_nav_pct"]) if d.get("basket_ratchet_cap_nav_pct") is not None else None,
             basket_ratchet_cap_cny=to_decimal(d["basket_ratchet_cap_cny"]) if d.get("basket_ratchet_cap_cny") is not None else None,
+            basket_rebalance_band=to_decimal(d["basket_rebalance_band"]) if d.get("basket_rebalance_band") is not None else None,
+            default_hk_fee_bps=to_decimal(d.get("default_hk_fee_bps", "0")),
+            default_cn_fee_bps=to_decimal(d.get("default_cn_fee_bps", "0")),
+            default_us_fee_bps=to_decimal(d.get("default_us_fee_bps", "0")),
+            fx_spread_bps=to_decimal(d.get("fx_spread_bps", "0")),
+            basket_proxy_fee_bps=to_decimal(d.get("basket_proxy_fee_bps", "0")),
+            basket_proxy_annual_drag=to_decimal(d.get("basket_proxy_annual_drag", "0")),
+            debt_annual_interest_rate=to_decimal(d.get("debt_annual_interest_rate", "0")),
+            buy_scaling_mode=d.get("buy_scaling_mode", "truncate"),
         )
 
 
@@ -513,6 +540,10 @@ class CLedgerRow:
     price_change_pct: Decimal
     horizon_days: int
     is_partial_horizon: bool = False
+    eval_price_adj: Optional[Decimal] = None
+    sell_fx: Optional[Decimal] = None
+    eval_fx: Optional[Decimal] = None
+    sell_value_cny: Optional[Decimal] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -523,7 +554,11 @@ class CLedgerRow:
             "quantity": str(self.quantity),
             "sell_price_raw": str(self.sell_price_raw),
             "eval_price_raw": str(self.eval_price_raw),
+            "eval_price_adj": None if self.eval_price_adj is None else str(self.eval_price_adj),
             "currency": self.currency,
+            "sell_fx": None if self.sell_fx is None else str(self.sell_fx),
+            "eval_fx": None if self.eval_fx is None else str(self.eval_fx),
+            "sell_value_cny": None if self.sell_value_cny is None else str(self.sell_value_cny),
             "sell_reason_cat": self.sell_reason_cat,
             "net_effect_cny": str(self.net_effect_cny),
             "price_change_pct": str(self.price_change_pct),

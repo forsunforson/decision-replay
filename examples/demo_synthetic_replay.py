@@ -19,11 +19,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from decision_replay.engine import MarketData, run_forks
+from decision_replay.engine import MarketData, infer_missing_deposits, run_forks
 from decision_replay.metrics import (
     build_comparison_summary,
     compute_branch_metrics,
     compute_branch_xirr,
+    summarize_c_ledger_overall,
 )
 from decision_replay.schema import (
     DecisionFork,
@@ -89,18 +90,26 @@ def main() -> None:
         basket_proxy_currency="CNY",
         basket_proxy_weight=Decimal("0.5"),
         basket_cash_annual_yield=Decimal("0.02"),
+        basket_rebalance_band=Decimal("0.10"),
+        basket_proxy_fee_bps=Decimal("5"),
+        basket_proxy_annual_drag=Decimal("0.002"),
+        default_hk_fee_bps=Decimal("15"),
+        fx_spread_bps=Decimal("25"),
         basket_dd_review_alert=Decimal("-0.15"),
         deep_bear_reflow_dd=Decimal("-0.99"),
         allow_negative_cash_auto_deposit=False,
     )
+    inferred = infer_missing_deposits(events, [], opening, market)
+    unified_events = events + inferred
     forks = [
-        DecisionFork("main", "Baseline (No Ratchet)", "", date(2024, 1, 1), RulePolicy("main", "Baseline", allow_negative_cash_auto_deposit=True)),
-        DecisionFork("skim_30", "30% Proportional Skim (50/50 Reservoir)", "", date(2024, 1, 1), RulePolicy("skim_30", "30% Skim", basket_ratchet_enabled=True, enforce_basket_floor_on_buy=True, basket_ratchet_inflow_ratio=Decimal("0.30"), **base_proxy)),
+        DecisionFork("main", "Baseline (No Ratchet)", "", date(2024, 1, 1), RulePolicy("main", "Baseline", allow_negative_cash_auto_deposit=False, default_hk_fee_bps=Decimal("15"), fx_spread_bps=Decimal("25"))),
+        DecisionFork("skim_30", "30% Proportional Skim (Truncate)", "", date(2024, 1, 1), RulePolicy("skim_30", "30% Skim", basket_ratchet_enabled=True, enforce_basket_floor_on_buy=True, basket_ratchet_inflow_ratio=Decimal("0.30"), **base_proxy)),
+        DecisionFork("skim_30_p", "30% Proportional Skim (Scaled)", "", date(2024, 1, 1), RulePolicy("skim_30_p", "30% Skim Scaled", basket_ratchet_enabled=True, enforce_basket_floor_on_buy=True, basket_ratchet_inflow_ratio=Decimal("0.30"), buy_scaling_mode="proportional", **base_proxy)),
         DecisionFork("cap_30pct", "30% NAV Cap (50% Skim Until Cap)", "", date(2024, 1, 1), RulePolicy("cap_30pct", "30% NAV Cap", basket_ratchet_enabled=True, enforce_basket_floor_on_buy=True, basket_ratchet_inflow_ratio=Decimal("0.50"), basket_ratchet_cap_nav_pct=Decimal("0.30"), **base_proxy)),
         DecisionFork("lock_100", "100% Sell-Lock (Extreme Reference)", "", date(2024, 1, 1), RulePolicy("lock_100", "100% Lock", basket_ratchet_enabled=True, enforce_basket_floor_on_buy=True, basket_ratchet_inflow_ratio=Decimal("1.0"), **base_proxy)),
     ]
 
-    results = run_forks(events, [], opening, market, forks)
+    results = run_forks(unified_events, [], opening, market, forks)
     price_lookup = {(p.trade_date, p.symbol): p.close_raw for p in prices}
     fx_lookup = {(f.trade_date, f.pair): f.rate for f in fx_points}
     avail_dates = sorted({p.trade_date for p in prices})
@@ -108,13 +117,15 @@ def main() -> None:
     metrics = {k: compute_branch_metrics(v, price_lookup, fx_lookup, avail_dates) for k, v in results.items()}
     summary = build_comparison_summary(list(metrics.values()), baseline_id="main")
     for row in summary:
-        xr = compute_branch_xirr(results[row["branch_id"]])
+        bid = row["branch_id"]
+        xr = compute_branch_xirr(results[bid])
+        co = summarize_c_ledger_overall(metrics[bid].c_ledger_rows, executed_events=results[bid].executed_events, fx_lookup=fx_lookup)
         xr_s = "N/A" if xr is None else f"{float(xr)*100:+.1f}%"
         print(
-            f"[{row['branch_id']:9s}] Final NAV: {float(row['final_nav_cny'])/1e4:7.1f}w | "
+            f"[{bid:9s}] Final NAV: {float(row['final_nav_cny'])/1e4:7.1f}w | "
             f"TWR: {float(row['total_twr_return'])*100:+5.1f}% | XIRR: {xr_s:>6s} | "
             f"MaxDD: {float(row['max_drawdown_twr'])*100:5.1f}% | Ulcer: {float(row['ulcer_index']):5.2f} | "
-            f"Martin: {float(row['martin_ratio']):5.2f}"
+            f"Martin: {float(row['martin_ratio']):5.2f} | C-Dedup: {float(co['dedup_net_effect_cny'])/1e4:+6.1f}w"
         )
 
 
