@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Private personal data & generated reports (NEVER commit!)
+data/
+reports/
+*.html
+*.json
+*.csv
+*.db
+.env
+.env.*
+config/local_*.yaml
+run_real_*.py
+run_multicycle_*.py
+M*_raw.*
+
+# OS
+.DS_Store
+._*
